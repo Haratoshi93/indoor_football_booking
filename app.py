@@ -1,7 +1,8 @@
 import streamlit as st
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+import concurrent.futures
 import re
 import datetime
 import time
@@ -10,6 +11,18 @@ from collections import defaultdict
 
 # 日本時間 (JST) のタイムゾーン定義
 JST = datetime.timezone(datetime.timedelta(hours=9))
+
+# コンパイル済み正規表現（HTML全体解析の代替として高速抽出に使用）
+TD_EMPTY_RE = re.compile(
+    r'<td\b[^>]*\bclass=["\'][^"\']*\bempty\b[^"\']*["\'][^>]*>(.*?)</td>',
+    re.DOTALL,
+)
+TAG_RE = re.compile(r"<[^>]+>")
+WS_RE = re.compile(r"\s+")
+PREFIX_TRIM_RE = re.compile(r"^.*?([A-Za-z0-9ア-ンあ-ん亜-熙])")
+SLOT_TEXT_RE = re.compile(
+    r"^(.*?)\s+(\d{1,2})月(\d{1,2})日.*?[）\)]\s*(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$"
+)
 
 # --- 施設情報 ---
 FACILITIES = {
@@ -61,11 +74,24 @@ st.write("")  # 少し余白
 search_clicked = st.button("全期間の空き状況を取得する", type="primary", use_container_width=True)
 
 
+@st.cache_resource
+def get_http_session():
+    """SSL/TLS接続を再利用するための共有HTTPセッションを返す"""
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+    })
+    return session
+
+
 def parse_slot_text(raw_text, week_start_date):
     """テキストから「コート名」「日付」「時間帯」を抽出する"""
-    text = re.sub(r'^.*?([A-Za-z0-9ア-ンあ-ん亜-熙])', r'\1', raw_text)
-    pattern = r'^(.*?)\s+(\d{1,2})月(\d{1,2})日.*?[）\)]\s*(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$'
-    match = re.search(pattern, text)
+    text = PREFIX_TRIM_RE.sub(r"\1", raw_text)
+    match = SLOT_TEXT_RE.search(text)
     if match:
         court = match.group(1)
         month = int(match.group(2))
@@ -97,65 +123,30 @@ def format_time(minutes):
     return f"{h:02d}:{m:02d}"
 
 
-def fetch_facility_data_for_weeks(session, shop_code, weeks, progress_bar=None, status_text=None, current_step=0, total_steps=1):
-    """指定した施設のデータを取得しつつ進捗を画面に表示する"""
-    today = datetime.datetime.now(JST).date()
-    raw_slots = []
-    consecutive_errors = 0
+def fetch_single_week(session, shop_code, week_index, target_date, today):
+    """指定した施設・週の空き枠データを取得して条件で絞り込む（ワーカースレッド専用）"""
+    if week_index == 0:
+        # 1週目は常に「今日から1週間分」を返す公式URLを使用する
+        url = f"https://yoyaku.labola.jp/r/shop/{shop_code}/calendar_week/"
+    else:
+        url = f"https://yoyaku.labola.jp/r/shop/{shop_code}/calendar_week/{target_date.year}/{target_date.month}/{target_date.day}/"
 
-    for i in range(weeks):
-        target_date = today + datetime.timedelta(days=i * 7)
-        if i == 0:
-            # 1週目は常に「今日から1週間分」を返す公式URLを使用する
-            url = f"https://yoyaku.labola.jp/r/shop/{shop_code}/calendar_week/"
-        else:
-            url = f"https://yoyaku.labola.jp/r/shop/{shop_code}/calendar_week/{target_date.year}/{target_date.month}/{target_date.day}/"
-
-        if consecutive_errors >= 3:
-            if status_text is not None:
-                st.warning(f"⚠️ {FACILITIES[shop_code]} はアクセス制限または通信エラーが続いたため検索を中断しました。")
-            break
-
-        if status_text is not None:
-            status_text.text(f"🔍 {FACILITIES[shop_code]} を検索中... ({i+1}/{weeks}週目)")
-
-        soup = None
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                resp = session.get(url, timeout=15)
-                if resp.status_code == 404:
-                    # 公開範囲外の週（404）はエラーやブロックではなくスキップする
-                    consecutive_errors = 0
-                    break
-                if resp.status_code in (403, 429, 500, 502, 503, 504):
-                    if status_text is not None:
-                        status_text.text(f"⏳ サーバー応答待ちのため再試行しています... ({attempt+1}/{max_retries})")
-                    time.sleep(3)
-                    continue
-                resp.raise_for_status()
-                resp.encoding = 'utf-8'
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                consecutive_errors = 0
-                break
-            except requests.RequestException:
-                if status_text is not None:
-                    status_text.text(f"⏳ サーバー応答待ちのため再試行しています... ({attempt+1}/{max_retries})")
-                time.sleep(3)
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            resp = session.get(url, timeout=15)
+            if resp.status_code == 404:
+                # 公開範囲外の週（404）はエラーやブロックではなくスキップする
+                return (shop_code, "not_found", [])
+            if resp.status_code in (403, 429, 500, 502, 503, 504):
+                time.sleep(1.5 * (attempt + 1))
                 continue
-        else:
-            # 3回連続でアクセス制限・通信エラーとなった場合
-            consecutive_errors += 1
+            resp.raise_for_status()
 
-        if progress_bar is not None:
-            progress_bar.progress(min((current_step + i + 1) / total_steps, 1.0))
-
-        if soup is not None:
-            slots = soup.find_all('td', class_='empty')
-            for slot in slots:
-                raw_text = slot.text.strip()
-                raw_text = re.sub(r'\s+', ' ', raw_text)
-
+            html = resp.content.decode("utf-8", errors="ignore")
+            week_slots = []
+            for cell_html in TD_EMPTY_RE.findall(html):
+                raw_text = WS_RE.sub(" ", TAG_RE.sub(" ", cell_html)).strip()
                 parsed = parse_slot_text(raw_text, target_date)
                 if parsed:
                     # 屋根無のコート、およびパーティールームは対象外
@@ -175,42 +166,67 @@ def fetch_facility_data_for_weeks(session, shop_code, weeks, progress_bar=None, 
                     # 土日祝・今日以降のみ
                     if dt >= today and (dt.weekday() >= 5 or jpholiday.is_holiday(dt)):
                         parsed['facility'] = FACILITIES[shop_code]
-                        raw_slots.append(parsed)
+                        week_slots.append(parsed)
 
-        # サーバー負荷軽減のための短い待機
-        time.sleep(0.4)
+            return (shop_code, "ok", week_slots)
+        except requests.RequestException:
+            time.sleep(1.5 * (attempt + 1))
+            continue
 
-    return raw_slots
+    return (shop_code, "error", [])
 
 
 def fetch_all_data(shop_codes, show_ui=True):
-    """全対象施設の空き状況を取得して2時間以上連続の枠を抽出する"""
+    """全対象施設の空き状況を高効率な並列処理で取得して2時間以上連続の枠を抽出する"""
     today = datetime.datetime.now(JST).date()
     all_raw_slots = []
     weeks = 10
     total_steps = len(shop_codes) * weeks
 
+    session = get_http_session()
+
+    # 応答サイズが重い施設（3453）を先に投入し、並列処理末尾の待ち時間を最小化する
+    ordered_codes = sorted(shop_codes, key=lambda c: 0 if c == '3453' else 1)
+    tasks = []
+    for code in ordered_codes:
+        for i in range(weeks):
+            target_date = today + datetime.timedelta(days=i * 7)
+            tasks.append((code, i, target_date))
+
     progress_bar = st.progress(0) if show_ui else None
     status_text = st.empty() if show_ui else None
+    if status_text is not None:
+        status_text.text(f"⚡ 全期間を並列で高速検索中... (0/{total_steps}週 完了)")
 
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
-    })
-
-    current_step = 0
+    error_counts = defaultdict(int)
+    completed = 0
     try:
-        for code in shop_codes:
-            res = fetch_facility_data_for_weeks(session, code, weeks, progress_bar, status_text, current_step, total_steps)
-            all_raw_slots.extend(res)
-            current_step += weeks
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [
+                executor.submit(fetch_single_week, session, code, i, target_date, today)
+                for code, i, target_date in tasks
+            ]
+            for future in concurrent.futures.as_completed(futures):
+                shop_code, status, week_slots = future.result()
+                completed += 1
+                if status == "error":
+                    error_counts[shop_code] += 1
+                elif week_slots:
+                    all_raw_slots.extend(week_slots)
+
+                if progress_bar is not None:
+                    progress_bar.progress(min(completed / total_steps, 1.0))
+                if status_text is not None:
+                    status_text.text(f"⚡ 全期間を並列で高速検索中... ({completed}/{total_steps}週 完了)")
     finally:
-        session.close()
         if progress_bar is not None:
             progress_bar.empty()
         if status_text is not None:
             status_text.empty()
+
+    if show_ui and error_counts:
+        for code, err_cnt in error_counts.items():
+            st.warning(f"⚠️ {FACILITIES[code]} の一部週（{err_cnt}週分）で通信エラーが発生しました。")
 
     # 重複排除
     unique_slots = {}
@@ -272,7 +288,7 @@ if search_clicked:
     if not selected_codes:
         st.warning("施設を1つ以上選択してください。")
     else:
-        with st.spinner("募集が開始されている全期間（向こう約10週間分）のデータを取得・分析しています...（約15〜25秒ほどかかります）"):
+        with st.spinner("募集が開始されている全期間（向こう約10週間分）のデータを高速取得しています...（約4〜6秒ほどかかります）"):
             try:
                 data = fetch_all_data(selected_codes)
             except Exception as e:
