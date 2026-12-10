@@ -1,9 +1,7 @@
 ﻿name: Keep Streamlit Awake
 
+# Disabled scheduled keep-awake after migrating to Google Cloud Run.
 on:
-  schedule:
-    - cron: '0 * * * *'
-    - cron: '0 0 1 * *'
   workflow_dispatch:
 
 permissions:

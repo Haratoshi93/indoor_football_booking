@@ -1,0 +1,9 @@
+venv/
+.venv/
+__pycache__/
+.git/
+.github/
+.env
+scratch/
+*.bat
+playwright.html
