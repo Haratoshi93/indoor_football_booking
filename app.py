@@ -1,4 +1,5 @@
 import streamlit as st
+import os
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
@@ -36,6 +37,47 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+NEW_CLOUD_RUN_URL = "https://indoor-football-booking-885552808197.asia-northeast1.run.app"
+
+
+def _is_legacy_streamlit_cloud() -> bool:
+    """ローカル(Windows)やCloud Run以外（＝旧Streamlit Community Cloud）で起動されたか判定する。"""
+    if os.environ.get("FORCE_LEGACY_REDIRECT") == "1":
+        return True
+    if os.environ.get("K_SERVICE"):
+        return False
+    if os.name == "nt":
+        return False
+    return True
+
+
+if _is_legacy_streamlit_cloud():
+    st.markdown(
+        f"""
+        <div style="max-width:560px;margin:40px auto;padding:28px 24px;border-radius:14px;
+                    border:1px solid #e2e8f0;background:#f8fafc;text-align:center;">
+            <h2 style="margin:0 0 12px;font-size:1.35rem;color:#0f172a;">
+                新しい URL に引っ越しました
+            </h2>
+            <p style="margin:0 0 20px;font-size:0.95rem;line-height:1.6;color:#334155;">
+                「フットサルコート 空き状況一覧」は Google Cloud Run へ移行しました。<br>
+                ブックマークの更新をお願いいたします。
+            </p>
+            <p style="margin:0 0 16px;font-size:0.82rem;word-break:break-all;color:#475569;">
+                {NEW_CLOUD_RUN_URL}
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.link_button(
+        "新しいサイトを開く",
+        NEW_CLOUD_RUN_URL,
+        type="primary",
+        use_container_width=True,
+    )
+    st.stop()
 
 # --- カスタムCSS ---
 custom_css = """
